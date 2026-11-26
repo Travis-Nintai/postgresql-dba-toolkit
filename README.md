@@ -15,9 +15,9 @@ PostgreSQL instance during development, not just reviewed.
 
 ```
 postgresql-dba-toolkit/
-├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging) and the query tuning lab setup
+├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging, RDS readiness) and the query tuning lab setup
 ├── bash/   -- runner and backup scripts with logging and exit codes
-├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, and the EXPLAIN ANALYZE tuning guide
+├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, and the AWS RDS PostgreSQL notes
 └── logs/   -- timestamped output from each run (gitignored)
 ```
 
@@ -33,6 +33,7 @@ postgresql-dba-toolkit/
 | `sql/vacuum_bloat_check.sql` | Vacuum health and bloat review: autovacuum settings, vacuums running now, tables by dead tuple load with a configurable flag threshold, never-vacuumed tables, transaction ID wraparound risk, transactions holding back the vacuum horizon, and large unused indexes |
 | `sql/connection_and_logging_check.sql` | Connection management and logging review: utilization against `max_connections`, connections by database, user, application, state, and backend type, idle-in-transaction and long idle sessions, long-running active queries, per-database connection limits, and the connection and logging settings in effect |
 | `sql/query_tuning_lab_setup.sql` | Builds the lab data for the query tuning guide: two fictional tables with only primary keys indexed, so the guide's queries run slowly first and fast after the indexes it adds |
+| `sql/rds_readiness_check.sql` | Readiness check for migrating a database to Amazon RDS for PostgreSQL: superuser and replication roles, unsupported or preload-dependent extensions, tables without a primary key, unlogged tables, large objects, foreign data wrappers, logical replication objects, RDS settings, and large tables, with a READY / REVIEW NEEDED / NOT READY verdict |
 
 Health check with defaults:
 
@@ -115,6 +116,20 @@ composite index, and a customer line-item join fixed by indexing the
 foreign key, plus the trap of a function on an indexed column that
 makes the planner ignore the index.
 
+RDS readiness check for a database being considered for migration:
+
+```
+psql -h db.example.local -U dba -d appdb -f sql/rds_readiness_check.sql
+```
+
+`docs/aws-rds-postgresql.md` explains what changes when PostgreSQL
+becomes managed: parameter groups, the `rds_superuser` role, the
+supported extension list, automated backups and point-in-time
+recovery, Multi-AZ instance versus Multi-AZ DB cluster versus read
+replicas, storage, monitoring, security, upgrades and Blue/Green
+deployments, and the migration methods in order of preference, with
+the full lab run of the readiness check behind it.
+
 ## Assumptions
 
 - PostgreSQL 10 or later. `pg_blocking_pids()` and the statistics views used
@@ -184,6 +199,20 @@ the index and ran a sequential scan at 12.4 ms, which the guide
 documents as a trap rather than a tuning win. Each query was run
 twice with matching results.
 
+The RDS readiness check was tested on the same PostgreSQL 16
+instance with a lab database built with one of each finding: a
+superuser role and a replication role, the `plpython3u` extension,
+`pg_stat_statements`, a `postgres_fdw` foreign server, a table
+without a primary key, an unlogged table, one large object, and a
+publication. The first run reported 2 blockers and 6 warnings with
+a NOT READY verdict; after each finding was fixed as the RDS notes
+doc recommends, the re-run reported 0 blockers, 0 warnings, and a
+READY verdict. The large-table threshold override was verified with
+`-v warn_large_table_mb=0`, which flagged all 3 lab tables. The
+`mysql_fdw` BLOCKER branch was logic-reviewed, not executed, because
+the `mysql_fdw` package is not installable in this lab; the foreign
+server section itself was exercised with a `postgres_fdw` server.
+
 ## Safety notes
 
 - Everything in `sql/` is read-only except `query_tuning_lab_setup.sql`,
@@ -206,7 +235,10 @@ slot and retained WAL awareness, autovacuum awareness, connection
 utilization and idle-in-transaction diagnosis with the logging settings
 that explain them, `EXPLAIN ANALYZE`
 plan reading with before and after evidence for index tuning, and the judgment to
-cancel before terminating. The same disciplines as the Oracle toolkit,
+cancel before terminating. It also covers the managed-database side:
+what RDS for PostgreSQL takes away, what the parameter group and the
+`rds_superuser` role replace, and how to measure a database for
+migration readiness before promising a date. The same disciplines as the Oracle toolkit,
 implemented the PostgreSQL way.
 
 ## Background
