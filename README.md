@@ -155,9 +155,15 @@ The backup workflow was tested end to end on the same PostgreSQL 16
 instance: a 10,000 row test table was dumped with `backup_database.sh`
 (exit 0, archive listing verified), restored into a second database, and
 confirmed identical by row count and value aggregates. A `pg_basebackup`
-base backup with WAL streaming also completed. The point-in-time recovery
-replay is documented as a walkthrough in the lab and was not executed end
-to end; the lab document says so plainly.
+base backup with WAL streaming also completed. The point-in-time
+recovery replay was executed end to end on December 2, 2026: WAL
+archiving on, base backup over a 10,000 row table, 100 rows written after
+the backup, a named restore point created, 100 more rows written, the
+table dropped, and the cluster recovered to the restore point from the
+base backup plus archived WAL. The recovered table held exactly the
+10,100 pre-target rows (sum 2,600,949.00) with zero post-target rows,
+and the cluster promoted to timeline 2. A fresh base backup was taken
+of the recovered cluster before the lab was torn down.
 
 The replication check was tested end to end on the same PostgreSQL 16
 instance with a local standby built by `pg_basebackup`: the standalone
@@ -235,7 +241,10 @@ slot and retained WAL awareness, autovacuum awareness, connection
 utilization and idle-in-transaction diagnosis with the logging settings
 that explain them, `EXPLAIN ANALYZE`
 plan reading with before and after evidence for index tuning, and the judgment to
-cancel before terminating. It also covers the managed-database side:
+cancel before terminating. It also covers backup and recovery properly:
+verified logical dumps, `pg_basebackup` physical backups, WAL archiving,
+and point-in-time recovery to a named restore point with the recovered
+state checked row by row. It also covers the managed-database side:
 what RDS for PostgreSQL takes away, what the parameter group and the
 `rds_superuser` role replace, and how to measure a database for
 migration readiness before promising a date. The same disciplines as the Oracle toolkit,
