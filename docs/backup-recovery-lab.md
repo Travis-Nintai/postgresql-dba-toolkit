@@ -112,32 +112,75 @@ to be in place *before* the incident:
 # postgresql.conf
 wal_level = replica
 archive_mode = on
-archive_command = 'test ! -f /var/lib/postgresql/archive/%f && cp %p /var/lib/postgresql/archive/%f'
+archive_command = 'test ! -f /var/lib/postgresql/pitr-archive/%f && cp %p /var/lib/postgresql/pitr-archive/%f'
 ```
 
 `archive_command` must return success only when the segment is safely
 stored. If it reports success and the file is not really there, the gap
 will be discovered during recovery, which is the worst possible time.
 
-### Recovery walkthrough (concepts and sequence)
+### Recovery, executed end to end
+
+The incident in this run: after the post-target batch, the table was
+dropped (`DROP TABLE lab_orders;`), simulating an accidental drop after
+a bad batch. The target was the named restore point `before_disaster`,
+created after the good batch and before the bad one, so recovery should
+bring back the 10,100 rows and leave the 100 post-target rows behind.
 
 1. Stop the cluster. Preserve the current `PGDATA` and any unarchived WAL
    before touching anything; the broken state is evidence and sometimes
-   recoverable data.
-2. Restore the base backup into a fresh data directory.
+   recoverable data. The preserved copy was kept aside for the duration
+   of the lab.
+
+2. Restore the base backup into a fresh data directory. The base backup
+   was copied into place with `cp -a`; the copy kept the mode of the
+   directory `pg_basebackup` had written into, which was 0755, and
+   PostgreSQL refused to start ("data directory has invalid permissions")
+   until the directory was set to 0700. Create the backup target as the
+   postgres user, or chmod the restored directory before starting.
+
 3. Configure recovery in `postgresql.conf` (PostgreSQL 12 and later):
 
    ```ini
-   restore_command = 'cp /var/lib/postgresql/archive/%f %p'
-   recovery_target_time = '2026-10-22 09:15:00'
+   restore_command = 'cp /var/lib/postgresql/pitr-archive/%f %p'
+   recovery_target_name = 'before_disaster'
+   recovery_target_action = 'promote'
    ```
 
+   A named restore point is a better target than a timestamp here: the
+   point was created deliberately between the two batches, so there is
+   no guessing about clock skew or which second the batch committed in.
+   Remove these settings after the promotion, or the next start will
+   carry recovery configuration it no longer needs.
+
 4. Signal recovery by creating the `recovery.signal` file in the data
-   directory, then start the server. It replays WAL from the archive up to
-   the target and then promotes itself.
-5. Verify the recovered state (the same count and aggregate comparisons as
-   Part 1, plus application-level spot checks), then take a fresh base
-   backup of the recovered cluster before calling it done.
+   directory, then start the server. It replays WAL from the archive up
+   to the target and then promotes itself. The log confirms it:
+
+   ```
+   LOG:  starting point-in-time recovery to "before_disaster"
+   LOG:  restored log file "000000010000000000000002" from archive
+   LOG:  restored log file "000000010000000000000003" from archive
+   LOG:  recovery stopping at restore point "before_disaster", time 2026-12-03 01:01:53.838558+00
+   LOG:  selected new timeline ID: 2
+   LOG:  archive recovery complete
+   LOG:  database system is ready to accept connections
+   ```
+
+   The `cp: cannot stat '.../00000002.history'` lines from the restore
+   command are normal: PostgreSQL probes for timeline history files that
+   do not exist yet, and the command failing for a missing history file
+   is expected, not an archiving problem.
+
+5. Verify the recovered state (the same count and aggregate comparisons
+   as Part 1, plus application-level spot checks), then take a fresh base
+   backup of the recovered cluster before calling it done. The recovered
+   cluster held 10,100 rows with sum 2,600,949.00, min 1, max 10100,
+   zero rows above 10100, and spot-checked rows identical to the
+   pre-disaster state, including their timestamps. `pg_is_in_recovery()`
+   returned false and the checkpoint timeline was 2, confirming the
+   promotion. A fresh base backup (31,577 kB) was taken immediately
+   after verification.
 
 Differences worth knowing: `recovery_target_action` can pause at the
 target instead of promoting, so you can connect read-only (hot standby
@@ -166,9 +209,33 @@ the exact steps above. Results:
   and completed: `base.tar.gz`, `pg_wal.tar.gz`, and `backup_manifest`
   were produced.
 
-The full PITR replay in Part 3 is documented as a walkthrough; the
-archive-and-replay cycle was not executed end to end in this stage of the
-lab, and this document does not claim otherwise.
+The point-in-time recovery replay in Part 3 was executed end to end on
+December 2, 2026 (PostgreSQL 16.15, Ubuntu 24.04), closing the
+walkthrough-only gap from the October run:
+
+- WAL archiving configured before the incident (`wal_level = replica`,
+  `archive_mode = on`, `archive_command` copying to a local archive
+  directory). The archiver recorded 4 archived segments and 0 failures
+  across the whole run.
+- Base backup taken with `pg_basebackup -Fp -X stream -c fast`
+  (31,560 kB) over the 10,000 row baseline (sum 2,594,900.00).
+- 100 post-backup rows inserted (10,100 rows, sum 2,600,949.00), then a
+  named restore point `before_disaster` created at LSN 0/300AC78,
+  then 100 post-target rows inserted (10,200 rows, sum 2,616,998.00).
+- Disaster simulated with `DROP TABLE lab_orders`; the cluster was
+  stopped, the broken data directory preserved aside, and the base
+  backup restored into a fresh data directory. The restore hit one real
+  snag: the copied directory kept mode 0755 and PostgreSQL refused to
+  start until it was set to 0700.
+- Recovery ran to the named restore point and promoted to timeline 2;
+  the log shows the stop at `before_disaster` (2026-12-03 01:01:53 UTC)
+  and the promotion.
+- Verification after recovery: 10,100 rows, sum 2,600,949.00, min 1,
+  max 10100, zero rows above 10100, and spot-checked rows identical to
+  the pre-disaster state including their timestamps. A fresh base
+  backup of the recovered cluster (31,577 kB) was taken before calling
+  the lab done, and the recovery settings were removed from the
+  configuration afterward.
 
 ## Failure modes worth rehearsing
 
