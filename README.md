@@ -15,9 +15,9 @@ PostgreSQL instance during development, not just reviewed.
 
 ```
 postgresql-dba-toolkit/
-├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging, RDS readiness) and the query tuning lab setup
+├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging, pg_stat_statements analysis, RDS readiness) and the query tuning lab setup
 ├── bash/   -- runner and backup scripts with logging and exit codes
-├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, and the AWS RDS PostgreSQL notes
+├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, the pg_stat_statements guide, and the AWS RDS PostgreSQL notes
 └── logs/   -- timestamped output from each run (gitignored)
 ```
 
@@ -33,6 +33,7 @@ postgresql-dba-toolkit/
 | `sql/vacuum_bloat_check.sql` | Vacuum health and bloat review: autovacuum settings, vacuums running now, tables by dead tuple load with a configurable flag threshold, never-vacuumed tables, transaction ID wraparound risk, transactions holding back the vacuum horizon, and large unused indexes |
 | `sql/connection_and_logging_check.sql` | Connection management and logging review: utilization against `max_connections`, connections by database, user, application, state, and backend type, idle-in-transaction and long idle sessions, long-running active queries, per-database connection limits, and the connection and logging settings in effect |
 | `sql/query_tuning_lab_setup.sql` | Builds the lab data for the query tuning guide: two fictional tables with only primary keys indexed, so the guide's queries run slowly first and fast after the indexes it adds |
+| `sql/pg_stat_statements_analysis.sql` | Workload-wide query performance review: whether pg_stat_statements is preloaded and created here, settings and statistics window, workload summary, and rankings by total time, mean time, calls, block I/O, and temporary-file spill, with clean setup guidance when the extension is missing |
 | `sql/rds_readiness_check.sql` | Readiness check for migrating a database to Amazon RDS for PostgreSQL: superuser and replication roles, unsupported or preload-dependent extensions, tables without a primary key, unlogged tables, large objects, foreign data wrappers, logical replication objects, RDS settings, and large tables, with a READY / REVIEW NEEDED / NOT READY verdict |
 
 Health check with defaults:
@@ -115,6 +116,18 @@ their real before and after plans: a recent-orders query fixed by one
 composite index, and a customer line-item join fixed by indexing the
 foreign key, plus the trap of a function on an indexed column that
 makes the planner ignore the index.
+
+Workload-wide query rankings from pg_stat_statements, to choose which
+query to tune first:
+
+```
+psql -h db.example.local -U dba -d appdb -f sql/pg_stat_statements_analysis.sql
+```
+
+`docs/pg-stat-statements.md` explains the two setup steps (preload
+library plus restart, then create the extension per database), how to
+read the total-time, mean-time, and calls rankings, and the lab run
+behind them.
 
 RDS readiness check for a database being considered for migration:
 
@@ -219,6 +232,23 @@ READY verdict. The large-table threshold override was verified with
 the `mysql_fdw` package is not installable in this lab; the foreign
 server section itself was exercised with a `postgres_fdw` server.
 
+The pg_stat_statements analysis was tested on the same PostgreSQL 16
+instance in both states. With the extension not yet created it
+reported the missing preload and extension, printed the setup steps,
+and exited 0. After enabling the library, restarting, creating the
+extension, and resetting the counters, a manufactured workload ran
+against a 100,000 row table: 200 primary-key point lookups at
+0.011 ms mean, 20 sequential-scan status counts at 14.686 ms, 10
+full-table aggregations at 31.387 ms, and 3 sorts forced to spill
+with `work_mem` at 64 kB at 135.376 ms. The total-time ranking put
+the 3 spilling sorts first at 39.3 percent of execution time, the
+mean-time ranking excluded them at the default minimum of 5 calls
+and included them with `-v min_calls=1`, and the spill section
+listed exactly that one query at 27,608 temporary blocks written
+(216 MB). A plain login role saw masked query text until granted
+`pg_monitor`. Testing caught one defect before commit: `round()` on
+a double precision percentage needed a cast to numeric.
+
 ## Safety notes
 
 - Everything in `sql/` is read-only except `query_tuning_lab_setup.sql`,
@@ -239,7 +269,8 @@ for session and lock analysis, `pg_stat_replication` and
 `pg_stat_wal_receiver` for standby lag on both sides of a pair, replication
 slot and retained WAL awareness, autovacuum awareness, connection
 utilization and idle-in-transaction diagnosis with the logging settings
-that explain them, `EXPLAIN ANALYZE`
+that explain them, workload-wide query ranking with
+`pg_stat_statements` to choose what to tune first, `EXPLAIN ANALYZE`
 plan reading with before and after evidence for index tuning, and the judgment to
 cancel before terminating. It also covers backup and recovery properly:
 verified logical dumps, `pg_basebackup` physical backups, WAL archiving,
