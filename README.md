@@ -15,9 +15,9 @@ PostgreSQL instance during development, not just reviewed.
 
 ```
 postgresql-dba-toolkit/
-├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging, pg_stat_statements analysis, RDS readiness) and the query tuning lab setup
+├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging, pg_stat_statements analysis, index health, RDS readiness) and the query tuning lab setup
 ├── bash/   -- runner and backup scripts with logging and exit codes
-├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, the pg_stat_statements guide, and the AWS RDS PostgreSQL notes
+├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, the pg_stat_statements guide, the index health guide, and the AWS RDS PostgreSQL notes
 └── logs/   -- timestamped output from each run (gitignored)
 ```
 
@@ -34,6 +34,7 @@ postgresql-dba-toolkit/
 | `sql/connection_and_logging_check.sql` | Connection management and logging review: utilization against `max_connections`, connections by database, user, application, state, and backend type, idle-in-transaction and long idle sessions, long-running active queries, per-database connection limits, and the connection and logging settings in effect |
 | `sql/query_tuning_lab_setup.sql` | Builds the lab data for the query tuning guide: two fictional tables with only primary keys indexed, so the guide's queries run slowly first and fast after the indexes it adds |
 | `sql/pg_stat_statements_analysis.sql` | Workload-wide query performance review: whether pg_stat_statements is preloaded and created here, settings and statistics window, workload summary, and rankings by total time, mean time, calls, block I/O, and temporary-file spill, with clean setup guidance when the extension is missing |
+| `sql/index_health_check.sql` | Index health review: statistics window, invalid or not-ready indexes from failed concurrent builds, indexes with no recorded scans, redundant exact-duplicate and left-prefix indexes, foreign keys with no supporting index, and largest indexes with their use |
 | `sql/rds_readiness_check.sql` | Readiness check for migrating a database to Amazon RDS for PostgreSQL: superuser and replication roles, unsupported or preload-dependent extensions, tables without a primary key, unlogged tables, large objects, foreign data wrappers, logical replication objects, RDS settings, and large tables, with a READY / REVIEW NEEDED / NOT READY verdict |
 
 Health check with defaults:
@@ -128,6 +129,19 @@ psql -h db.example.local -U dba -d appdb -f sql/pg_stat_statements_analysis.sql
 library plus restart, then create the extension per database), how to
 read the total-time, mean-time, and calls rankings, and the lab run
 behind them.
+
+Index health review, listing unused indexes of any size:
+
+```
+psql -h db.example.local -U dba -d appdb -v min_unused_index_mb=0 \
+  -f sql/index_health_check.sql
+```
+
+`docs/index-health.md` explains how to read the statistics window
+before believing an unused finding, why an invalid index from a
+failed concurrent build still costs writes, how to choose between
+a redundant pair, why foreign keys need an index PostgreSQL does
+not create for you, and the lab run behind the script.
 
 RDS readiness check for a database being considered for migration:
 
@@ -249,6 +263,23 @@ listed exactly that one query at 27,608 temporary blocks written
 `pg_monitor`. Testing caught one defect before commit: `round()` on
 a double precision percentage needed a cast to numeric.
 
+The index health check was tested on the same PostgreSQL 16
+instance with a lab database built with one of each finding:
+20,000 customers, 100,000 orders, and 200,000 line items, with an
+unused index, an exact duplicate, a left-prefix redundant index, a
+unique index left invalid by a failed `CREATE UNIQUE INDEX
+CONCURRENTLY`, and a foreign key with no supporting index, plus
+primary key, unique, partial, and expression indexes that must not
+be flagged. The first run reported 1 invalid index, 4 unused
+indexes totaling 4,632 kB at a zero size threshold (1 at the
+default 1 MB threshold), 3 redundant rows, and 1 of 2 foreign keys
+without an index, with an ACTION verdict. The planner had scanned
+the duplicate and left the original index at zero scans. After
+each finding was fixed as the guide recommends, the re-run
+reported zero in every category and an OK verdict. Testing caught
+three defects before commit: TOAST indexes counted in the
+inventory, and two cast errors on the foreign key column list.
+
 ## Safety notes
 
 - Everything in `sql/` is read-only except `query_tuning_lab_setup.sql`,
@@ -270,7 +301,9 @@ for session and lock analysis, `pg_stat_replication` and
 slot and retained WAL awareness, autovacuum awareness, connection
 utilization and idle-in-transaction diagnosis with the logging settings
 that explain them, workload-wide query ranking with
-`pg_stat_statements` to choose what to tune first, `EXPLAIN ANALYZE`
+`pg_stat_statements` to choose what to tune first, index lifecycle
+judgment (unused, redundant, invalid, and missing foreign key
+indexes, with the statistics window read before any drop), `EXPLAIN ANALYZE`
 plan reading with before and after evidence for index tuning, and the judgment to
 cancel before terminating. It also covers backup and recovery properly:
 verified logical dumps, `pg_basebackup` physical backups, WAL archiving,
