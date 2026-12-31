@@ -15,9 +15,9 @@ PostgreSQL instance during development, not just reviewed.
 
 ```
 postgresql-dba-toolkit/
-├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, vacuum and bloat, connection and logging, pg_stat_statements analysis, index health, RDS readiness) and the query tuning lab setup
+├── sql/    -- psql diagnostic scripts (health check, blocking sessions, replication status, logical replication health, vacuum and bloat, connection and logging, pg_stat_statements analysis, index health, RDS readiness) and the query tuning lab setup
 ├── bash/   -- runner and backup scripts with logging and exit codes
-├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, the pg_stat_statements guide, the index health guide, and the AWS RDS PostgreSQL notes
+├── docs/   -- script conventions, runbooks, the backup and recovery lab, replication setup, the logical replication guide, the vacuum and bloat guide, the connection and logging guide, the EXPLAIN ANALYZE tuning guide, the pg_stat_statements guide, the index health guide, and the AWS RDS PostgreSQL notes
 └── logs/   -- timestamped output from each run (gitignored)
 ```
 
@@ -35,6 +35,7 @@ postgresql-dba-toolkit/
 | `sql/query_tuning_lab_setup.sql` | Builds the lab data for the query tuning guide: two fictional tables with only primary keys indexed, so the guide's queries run slowly first and fast after the indexes it adds |
 | `sql/pg_stat_statements_analysis.sql` | Workload-wide query performance review: whether pg_stat_statements is preloaded and created here, settings and statistics window, workload summary, and rankings by total time, mean time, calls, block I/O, and temporary-file spill, with clean setup guidance when the extension is missing |
 | `sql/index_health_check.sql` | Index health review: statistics window, invalid or not-ready indexes from failed concurrent builds, indexes with no recorded scans, redundant exact-duplicate and left-prefix indexes, foreign keys with no supporting index, and largest indexes with their use |
+| `sql/logical_replication_health_check.sql` | Logical replication review for the current database: settings, publications with a replica identity risk flag per published table, subscriptions and whether their apply workers are running, cumulative apply and sync error counts, per-table initial sync state, and logical slots with retained WAL, with a summary verdict. The subscription connection string is never printed |
 | `sql/rds_readiness_check.sql` | Readiness check for migrating a database to Amazon RDS for PostgreSQL: superuser and replication roles, unsupported or preload-dependent extensions, tables without a primary key, unlogged tables, large objects, foreign data wrappers, logical replication objects, RDS settings, and large tables, with a READY / REVIEW NEEDED / NOT READY verdict |
 
 Health check with defaults:
@@ -143,6 +144,22 @@ failed concurrent build still costs writes, how to choose between
 a redundant pair, why foreign keys need an index PostgreSQL does
 not create for you, and the lab run behind the script.
 
+Logical replication review, run in the publisher or subscriber
+database, flagging an inactive slot once it retains over 256 MB
+of WAL:
+
+```
+psql -h db.example.local -U dba -d appdb -v warn_retained_wal_mb=256 \
+  -f sql/logical_replication_health_check.sql
+```
+
+`docs/logical-replication.md` explains when logical replication is
+the right tool instead of streaming, how to build a publication
+and subscription pair, why replica identity has to be decided
+before the first update, how to add a table and refresh, what an
+apply error retry loop looks like, and how an inactive slot fills
+a disk, with the full lab run behind the script.
+
 RDS readiness check for a database being considered for migration:
 
 ```
@@ -159,9 +176,11 @@ the full lab run of the readiness check behind it.
 
 ## Assumptions
 
-- PostgreSQL 10 or later. `pg_blocking_pids()` and the statistics views used
-  here exist in every supported version, and the conditional `\set` defaults
-  need psql 10 or later.
+- PostgreSQL 10 or later for most scripts. `pg_blocking_pids()` and the
+  statistics views used here exist in every supported version, and the
+  conditional `\set` defaults need psql 10 or later. The logical
+  replication health check needs PostgreSQL 15 or later, for
+  `pg_stat_subscription_stats` and publication row filters.
 - Run as a user that can read `pg_stat_activity`, `pg_locks`, and
   `pg_stat_replication`. A superuser works; a dedicated monitoring role with
   `pg_monitor` granted is the better production answer.
@@ -280,6 +299,29 @@ reported zero in every category and an OK verdict. Testing caught
 three defects before commit: TOAST indexes counted in the
 inventory, and two cast errors on the foreign key column list.
 
+The logical replication health check was tested on the same
+PostgreSQL 16 instance with a publication database and a
+subscription database on one cluster. Initial sync copied 1,000
+orders and 100 events exactly, and the publisher run flagged the
+events table, which has no primary key, for replica identity
+risk; an update to that table then errored on the publisher
+exactly as flagged, while inserts replicated. Change replication
+was verified with 100 inserts, 10 updates, and 10 deletes
+arriving exactly. A disabled subscription was flagged ACTION
+while 50 orders waited on the publisher, then caught up on
+re-enable. A conflicting local row on the subscriber produced
+apply errors and a worker caught between restarts, and deleting
+the local row let replication recover. An orphaned logical slot
+retained 11 MB of WAL and flagged REVIEW at the default
+threshold and ACTION at a zero threshold. Two 200,000 row tables
+were added to the publication and refreshed into the
+subscription, with the check catching one table in data-copy
+state during its initial sync. After cleanup both sides
+reported OK, and a database with no logical replication
+reported NOT CONFIGURED. Testing caught two defects before
+commit: subscription error statistics leaking across databases,
+and replica identity full not counted in the summary verdict.
+
 ## Safety notes
 
 - Everything in `sql/` is read-only except `query_tuning_lab_setup.sql`,
@@ -303,7 +345,9 @@ utilization and idle-in-transaction diagnosis with the logging settings
 that explain them, workload-wide query ranking with
 `pg_stat_statements` to choose what to tune first, index lifecycle
 judgment (unused, redundant, invalid, and missing foreign key
-indexes, with the statistics window read before any drop), `EXPLAIN ANALYZE`
+indexes, with the statistics window read before any drop), logical
+replication operations (publications, subscriptions, replica
+identity, apply errors, initial sync state, and slot retained WAL), `EXPLAIN ANALYZE`
 plan reading with before and after evidence for index tuning, and the judgment to
 cancel before terminating. It also covers backup and recovery properly:
 verified logical dumps, `pg_basebackup` physical backups, WAL archiving,
